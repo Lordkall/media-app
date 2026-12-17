@@ -107,7 +107,8 @@ class BackgroundStepRecording(private val context: Context) {
         val first = Instant.ofEpochMilli(firstAt)
         val today = now.atZone(zone).toLocalDate()
         val firstDay = first.atZone(zone).toLocalDate()
-        val oldest = today.minusDays(if (history) 9 else 1)
+        val currentWeekMonday = today.minusDays((today.dayOfWeek.value - 1).toLong())
+        val oldest = maxOf(currentWeekMonday, today.minusDays(if (history) 6 else 1))
         val startDay = maxOf(firstDay, oldest)
         val tasks = generateSequence(startDay) { it.plusDays(1) }.takeWhile { it <= today }.map { day ->
             val start = maxOf(first, day.atStartOfDay(zone).toInstant())

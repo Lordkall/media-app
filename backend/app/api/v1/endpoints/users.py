@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Response, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, status, Response, Request
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import base64
@@ -16,6 +16,7 @@ from fastapi.security import OAuth2PasswordBearer
 from pydantic import BaseModel, EmailStr
 import html
 import os
+from app.core.demographics import local_today
 from app.core.security import SECRET_KEY, ALGORITHM, verify_password, get_password_hash
 
 router = APIRouter()
@@ -224,17 +225,22 @@ async def read_users_me(current_user: User = Depends(get_current_user), db: Asyn
 @router.get("/{user_id}/avatar")
 async def read_user_avatar(
     user_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     user = await db.get(User, user_id)
     if not user or not user.avatar_data:
         raise HTTPException(status_code=404, detail="Avatar not found")
+    cache_control = (
+        "public, max-age=86400, immutable"
+        if request.query_params.get("v")
+        else "no-cache, must-revalidate"
+    )
     return Response(
         content=base64.b64decode(user.avatar_data),
         media_type=user.avatar_content_type or "image/jpeg",
         headers={
-            "Cache-Control": "no-cache, no-store, must-revalidate",
-            "Pragma": "no-cache",
+            "Cache-Control": cache_control,
         },
     )
 
@@ -273,6 +279,20 @@ async def update_users_me(
     await db.refresh(current_user)
     return current_user
 
+def current_step_week_start() -> date:
+    today = local_today()
+    return today - timedelta(days=today.weekday())
+
+
+async def purge_previous_step_weeks(db: AsyncSession, user_id: int, week_start: date) -> None:
+    await db.execute(
+        delete(DailyStepCount).where(
+            DailyStepCount.user_id == user_id,
+            DailyStepCount.day < week_start,
+        )
+    )
+
+
 async def read_step_week(db: AsyncSession, user_id: int, week_start: date) -> dict[str, int]:
     totals = await db.execute(
         select(DailyStepCount.day, DailyStepCount.steps).where(
@@ -291,12 +311,18 @@ def validate_step_week(week_start: date) -> None:
 
 @router.get("/me/steps")
 async def get_daily_steps(
-    week_start: date,
+    week_start: date | None = None,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    validate_step_week(week_start)
-    return await read_step_week(db, current_user.id, week_start)
+    current_week = current_step_week_start()
+    if week_start is not None:
+        validate_step_week(week_start)
+    await purge_previous_step_weeks(db, current_user.id, current_week)
+    await db.commit()
+    if week_start is not None and week_start != current_week:
+        return {}
+    return await read_step_week(db, current_user.id, current_week)
 
 
 @router.put("/me/steps")
@@ -306,16 +332,24 @@ async def sync_daily_steps(
     db: AsyncSession = Depends(get_db),
 ):
     validate_step_week(payload.week_start)
-    if payload.totals:
+    current_week = current_step_week_start()
+    week_end = current_week + timedelta(days=6)
+    await purge_previous_step_weeks(db, current_user.id, current_week)
+    current_week_totals = {
+        day: steps
+        for day, steps in sorted(payload.totals.items())
+        if current_week <= day <= week_end
+    }
+    if current_week_totals:
         insert_totals = insert(DailyStepCount).values([
             {"user_id": current_user.id, "day": day, "steps": steps}
-            for day, steps in sorted(payload.totals.items())
+            for day, steps in current_week_totals.items()
         ])
         await db.execute(insert_totals.on_conflict_do_update(
             index_elements=[DailyStepCount.user_id, DailyStepCount.day],
             set_={"steps": func.greatest(DailyStepCount.steps, insert_totals.excluded.steps)},
         ))
-    result = await read_step_week(db, current_user.id, payload.week_start)
+    result = await read_step_week(db, current_user.id, current_week)
     await db.commit()
     return result
 
@@ -478,15 +512,36 @@ async def get_bcv_rate(db: AsyncSession = Depends(get_db)):
     return {"rate": rate.tasa if rate else 36.5}
 
 @router.get("/me/notifications")
+@router.get("/me/notifications/unread-count")
+async def get_unread_notifications_count(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.models.notifications import Notification
+    count = await db.scalar(
+        select(func.count(Notification.id)).where(
+            Notification.user_id == current_user.id,
+            Notification.is_read == False,
+        )
+    )
+    return {"count": int(count or 0)}
+
+
+@router.get("/me/notifications")
 async def get_my_notifications(
+    limit: int = Query(default=50, ge=1, le=200),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     from app.models.notifications import Notification, NotificationType
     from app.models.subscriptions import Subscription
     from app.models.doctors import Doctor
-    role_str = str(current_user.role.value) if hasattr(current_user.role, 'value') else str(current_user.role)
-    query = select(Notification).where(Notification.user_id == current_user.id).order_by(Notification.created_at.desc())
+    query = (
+        select(Notification)
+        .where(Notification.user_id == current_user.id)
+        .order_by(Notification.created_at.desc())
+        .limit(limit)
+    )
     result = await db.execute(query)
     notifications = result.scalars().all()
     
@@ -533,38 +588,63 @@ async def get_my_notifications(
             except (ValueError, IndexError):
                 registered_user_id = None
             if registered_user_id is not None:
-                registered_user = await db.get(User, registered_user_id)
-                registered_doctor = await db.scalar(
-                    select(Doctor).where(Doctor.user_id == registered_user_id)
-                )
-                if registered_user and registered_doctor:
+                doctor_row = (await db.execute(
+                    select(
+                        User.first_name,
+                        User.last_name,
+                        User.identity_document,
+                        Doctor.medical_license_number,
+                        Doctor.medical_license_certificate_mime_type,
+                        (
+                            Doctor.medical_license_certificate_base64.is_not(None)
+                            & (Doctor.medical_license_certificate_base64 != "")
+                        ).label("has_certificate"),
+                    )
+                    .join(Doctor, Doctor.user_id == User.id)
+                    .where(User.id == registered_user_id)
+                )).first()
+                if doctor_row:
                     data["doctor_registration_details"] = {
-                        "doctor_name": f"{registered_user.first_name} {registered_user.last_name}".strip(),
-                        "identity_document": registered_user.identity_document,
-                        "medical_license_number": registered_doctor.medical_license_number,
-                        "certificate_base64": registered_doctor.medical_license_certificate_base64,
-                        "certificate_mime_type": registered_doctor.medical_license_certificate_mime_type,
+                        "doctor_user_id": registered_user_id,
+                        "doctor_name": f"{doctor_row.first_name} {doctor_row.last_name}".strip(),
+                        "identity_document": doctor_row.identity_document,
+                        "medical_license_number": doctor_row.medical_license_number,
+                        "has_certificate": bool(doctor_row.has_certificate),
+                        "certificate_mime_type": doctor_row.medical_license_certificate_mime_type,
                     }
         
         if n.action_url and n.action_url.startswith("approve_subscription:"):
             sub_id = int(n.action_url.split(":")[1])
-            sub = await db.scalar(select(Subscription).where(Subscription.id == sub_id))
+            sub_row = (await db.execute(
+                select(
+                    Subscription.id,
+                    Subscription.doctor_id,
+                    Subscription.clinic_id,
+                    Subscription.plan,
+                    Subscription.status,
+                    Subscription.reference_number,
+                    Subscription.amount_bs,
+                    (
+                        Subscription.screenshot_base64.is_not(None)
+                        & (Subscription.screenshot_base64 != "")
+                    ).label("has_screenshot"),
+                ).where(Subscription.id == sub_id)
+            )).first()
             from app.models.subscriptions import SubscriptionStatus
-            if sub:
+            if sub_row:
                 owner_name = "Usuario"
                 entity_kind = "doctor"
-                if sub.doctor_id:
-                    from app.models.doctors import Doctor
+                if sub_row.doctor_id:
                     doctor_user_id = await db.scalar(
-                        select(Doctor.user_id).where(Doctor.id == sub.doctor_id)
+                        select(Doctor.user_id).where(Doctor.id == sub_row.doctor_id)
                     )
                     owner = await db.get(User, doctor_user_id) if doctor_user_id else None
                     if owner:
                         owner_name = f"{'Dra.' if owner.gender in ['Femenino', 'Femenina'] else 'Dr.'} {owner.first_name} {owner.last_name}"
-                elif sub.clinic_id:
+                elif sub_row.clinic_id:
                     from app.models.clinics import Clinic
                     clinic_user_id = await db.scalar(
-                        select(Clinic.user_id).where(Clinic.id == sub.clinic_id)
+                        select(Clinic.user_id).where(Clinic.id == sub_row.clinic_id)
                     )
                     owner = await db.get(User, clinic_user_id) if clinic_user_id else None
                     entity_kind = "clinic"
@@ -574,26 +654,26 @@ async def get_my_notifications(
                     payment_decision = "approved"
                 elif n.title == "Pago Rechazado":
                     payment_decision = "rejected"
-                elif sub.status == SubscriptionStatus.PENDING_APPROVAL:
+                elif sub_row.status == SubscriptionStatus.PENDING_APPROVAL:
                     payment_decision = "pending"
                 else:
                     # Preserve the payment decision even if a later plan replaces
                     # this subscription and changes its current status to cancelled.
-                    payment_decision = "approved" if sub.status in (
+                    payment_decision = "approved" if sub_row.status in (
                         SubscriptionStatus.ACTIVE,
                         SubscriptionStatus.EXPIRED,
                         SubscriptionStatus.GRACE_PERIOD,
                     ) else "rejected"
 
                 data["payment_details"] = {
-                    "sub_id": sub.id,
+                    "sub_id": sub_row.id,
                     "owner_name": owner_name,
                     "entity_kind": entity_kind,
-                    "plan": sub.plan.value,
+                    "plan": sub_row.plan.value,
                     "status": payment_decision,
-                    "reference_number": sub.reference_number,
-                    "amount_bs": sub.amount_bs,
-                    "screenshot_base64": sub.screenshot_base64
+                    "reference_number": sub_row.reference_number,
+                    "amount_bs": sub_row.amount_bs,
+                    "has_screenshot": bool(sub_row.has_screenshot),
                 }
         out.append(data)
 

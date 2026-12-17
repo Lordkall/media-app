@@ -57,7 +57,7 @@ class _DoctorHomeTabState extends State<DoctorHomeTab> {
     super.initState();
     _fetchData();
     // Refresh today's schedule and account data periodically.
-    _pollingTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+    _pollingTimer = Timer.periodic(const Duration(seconds: 60), (_) {
       if (mounted) _fetchData();
     });
   }

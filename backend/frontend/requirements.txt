@@ -1,7 +1,0 @@
-requests
-SQLAlchemy
-pg8000
-python-jose
-urllib3
-websocket-client
-websockets

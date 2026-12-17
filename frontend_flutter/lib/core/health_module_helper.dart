@@ -205,6 +205,35 @@ class HealthModuleHelper {
     return _dayKey(DateTime(now.year, now.month, now.day - now.weekday + 1));
   }
 
+  static Future<void> _prunePreviousWeekSteps(
+    SharedPreferences prefs,
+    String monday,
+  ) async {
+    final prefixes = [
+      'user_${_activeUserId}_${_stepsKey}_',
+      'user_${_activeUserId}_${_recordedStepsKey}_',
+      'user_${_activeUserId}_${_remoteStepsKey}_',
+      'user_${_activeUserId}_${_pendingStepsKey}_',
+    ];
+    final staleKeys = <String>[];
+    for (final key in prefs.getKeys()) {
+      for (final prefix in prefixes) {
+        if (!key.startsWith(prefix)) continue;
+        final day = key.substring(prefix.length);
+        if (day.length != 10 || day.compareTo(monday) < 0) {
+          staleKeys.add(key);
+        }
+        break;
+      }
+    }
+    for (final key in staleKeys) {
+      await prefs.remove(key);
+    }
+    if (prefs.getString(_userKey(_weeklyStepsWeekKey)) != monday) {
+      await prefs.remove(_userKey(_weeklyStepsKey));
+    }
+  }
+
   static String _dailyKey(String key, String day) => _userKey('${key}_$day');
 
   static int _deviceTotal(SharedPreferences prefs, String day) => math.max(
@@ -249,8 +278,10 @@ class HealthModuleHelper {
         if (generation != _accountGeneration || !isEnabledNotifier.value)
           return;
         await _resetDay();
+        final monday = _getCurrentWeekMondayStr();
         final before = metricsNotifier.value.steps;
         for (final entry in totals.entries) {
+          if (entry.key.compareTo(monday) < 0) continue;
           final key = _dailyKey(_recordedStepsKey, entry.key);
           final value = entry.value.clamp(0, 100000);
           if (value <= (prefs.getInt(key) ?? 0)) continue;
@@ -259,9 +290,12 @@ class HealthModuleHelper {
               _deviceTotal(prefs, entry.key));
         }
         final steps = _dailyTotal(prefs, _getTodayStr());
+        final weekly = _readWeek(prefs, monday);
+        await prefs.setString(_userKey(_weeklyStepsWeekKey), monday);
+        await prefs.setString(_userKey(_weeklyStepsKey), weekly.join(','));
         metricsNotifier.value = metricsNotifier.value.copyWith(
           steps: steps,
-          weeklySteps: _readWeek(prefs, _getCurrentWeekMondayStr()),
+          weeklySteps: weekly,
         );
         if (steps > before) {
           await _checkStepGoalCelebration(
@@ -339,6 +373,9 @@ class HealthModuleHelper {
   }
 
   static List<int> _readWeek(SharedPreferences prefs, String monday) {
+    if (monday != _getCurrentWeekMondayStr()) {
+      return List<int>.filled(7, 0);
+    }
     final saved = prefs.getString(_userKey(_weeklyStepsWeekKey)) == monday
         ? prefs.getString(_userKey(_weeklyStepsKey))?.split(',')
         : null;
@@ -362,11 +399,15 @@ class HealthModuleHelper {
     final prefs = await SharedPreferences.getInstance();
     final now = DateTime.now();
     final today = _dayKey(now);
+    final monday = _getCurrentWeekMondayStr();
+    await _prunePreviousWeekSteps(prefs, monday);
     if (prefs.getString(_userKey(_lastDayDateKey)) == today) return;
 
-    final weekly = _readWeek(prefs, _getCurrentWeekMondayStr());
+    final weekly = _readWeek(prefs, monday);
     await prefs.setInt(_userKey(_waterMlKey), 0);
     await prefs.setString(_userKey(_lastDayDateKey), today);
+    await prefs.setString(_userKey(_weeklyStepsWeekKey), monday);
+    await prefs.setString(_userKey(_weeklyStepsKey), weekly.join(','));
 
     metricsNotifier.value = metricsNotifier.value.copyWith(
       steps: weekly[now.weekday - 1],
@@ -401,18 +442,21 @@ class HealthModuleHelper {
       final prefs = await SharedPreferences.getInstance();
       final token = _accountToken(prefs, user);
       if (token == null) return;
+      final monday = _getCurrentWeekMondayStr();
+      await _prunePreviousWeekSteps(prefs, monday);
       final prefix = 'user_${user}_${_pendingStepsKey}_';
       final keys = prefs
           .getKeys()
-          .where((key) => key.startsWith(prefix))
+          .where((key) =>
+              key.startsWith(prefix) &&
+              key.substring(prefix.length).compareTo(monday) >= 0)
           .toList()
         ..sort();
       final totals = {
-        for (final key in keys.take(100))
+        for (final key in keys.take(7))
           key.substring(prefix.length): prefs.getInt(key) ?? 0,
       };
       if (!refresh && totals.isEmpty) return;
-      final monday = _getCurrentWeekMondayStr();
       final response = await ApiClient.put(
         '/users/me/steps',
         {'week_start': monday, 'totals': totals},
@@ -426,10 +470,12 @@ class HealthModuleHelper {
           if (prefs.getInt(key) == entry.value) await prefs.remove(key);
         }
         if (generation != _accountGeneration) return;
-        await _cacheSyncedSteps(prefs, remote);
+        await _cacheSyncedSteps(prefs, remote, monday);
         if (monday != _getCurrentWeekMondayStr()) return;
         await _resetDay();
         final weekly = _readWeek(prefs, monday);
+        await prefs.setString(_userKey(_weeklyStepsWeekKey), monday);
+        await prefs.setString(_userKey(_weeklyStepsKey), weekly.join(','));
         metricsNotifier.value = metricsNotifier.value.copyWith(
           steps: _dailyTotal(prefs, _getTodayStr()),
           weeklySteps: weekly,
@@ -445,8 +491,10 @@ class HealthModuleHelper {
   static Future<void> _cacheSyncedSteps(
     SharedPreferences prefs,
     Map<String, int> remote,
+    String monday,
   ) async {
     for (final entry in remote.entries) {
+      if (entry.key.compareTo(monday) < 0) continue;
       final key = _dailyKey(_remoteStepsKey, entry.key);
       if (entry.value > (prefs.getInt(key) ?? 0)) {
         await prefs.setInt(key, entry.value);
@@ -456,16 +504,21 @@ class HealthModuleHelper {
 
   static Future<List<int>> loadStepWeek(DateTime start) async {
     final monday = _dayKey(start);
+    final currentMonday = _getCurrentWeekMondayStr();
+    if (monday != currentMonday) {
+      return List<int>.filled(7, 0);
+    }
     final generation = _accountGeneration;
     final prefs = await SharedPreferences.getInstance();
     if (generation != _accountGeneration) {
       throw StateError('La cuenta cambió.');
     }
+    await _prunePreviousWeekSteps(prefs, currentMonday);
     final token = _accountToken(prefs, _activeUserId);
     if (token != null) {
       try {
         final response = await ApiClient.get(
-          '/users/me/steps?week_start=$monday',
+          '/users/me/steps?week_start=$currentMonday',
           accessToken: token,
         ).timeout(const Duration(seconds: 10));
         if (response.statusCode != 200) {
@@ -474,18 +527,18 @@ class HealthModuleHelper {
         final remote = Map<String, int>.from(jsonDecode(response.body) as Map);
         await _track(() async {
           if (generation == _accountGeneration) {
-            await _cacheSyncedSteps(prefs, remote);
+            await _cacheSyncedSteps(prefs, remote, currentMonday);
           }
         });
       } catch (_) {
         if (generation != _accountGeneration ||
-            _readWeek(prefs, monday).every((total) => total == 0)) {
+            _readWeek(prefs, currentMonday).every((total) => total == 0)) {
           rethrow;
         }
       }
     }
     if (generation != _accountGeneration) throw StateError('La cuenta cambió.');
-    return _readWeek(prefs, monday);
+    return _readWeek(prefs, currentMonday);
   }
 
   /// Inicialización global al arrancar la app.
@@ -537,6 +590,7 @@ class HealthModuleHelper {
           final now = DateTime.now();
           final today = _dayKey(now);
           final monday = _getCurrentWeekMondayStr();
+          await _prunePreviousWeekSteps(prefs, monday);
           final st = _dailyTotal(prefs, today);
           final water = prefs.getString(_userKey(_lastDayDateKey)) == today
               ? prefs.getInt(_userKey(_waterMlKey)) ?? 0

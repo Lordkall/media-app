@@ -32,38 +32,6 @@ class _HealthTabState extends State<HealthTab> with TickerProviderStateMixin {
   Timer? _webWaterReminder;
   Timer? _webBreathingReminder;
   (bool, int, int, int)? _webWaterSettings;
-  DateTime? _historyWeek;
-  List<int>? _historySteps;
-  bool _loadingHistory = false;
-
-  void _changeStepWeek(int direction) {
-    final now = DateTime.now();
-    final currentWeek = DateTime(now.year, now.month, now.day - now.weekday + 1);
-    final start = _historyWeek ?? currentWeek;
-    final next = DateTime(start.year, start.month, start.day + direction * 7);
-    setState(() {
-      _historyWeek = next.isBefore(currentWeek) ? next : null;
-      _historySteps = null;
-      _loadingHistory = _historyWeek != null;
-      _selectedDayIndex = _historyWeek == null ? now.weekday - 1 : 6;
-    });
-    if (_historyWeek != null) unawaited(_loadStepWeek(next));
-  }
-
-  Future<void> _loadStepWeek(DateTime week) async {
-    try {
-      final steps = await HealthModuleHelper.loadStepWeek(week);
-      if (mounted && _historyWeek == week) {
-        setState(() => _historySteps = steps);
-      }
-    } catch (_) {
-      // La tarjeta muestra una opción para reintentar.
-    } finally {
-      if (mounted && _historyWeek == week) {
-        setState(() => _loadingHistory = false);
-      }
-    }
-  }
 
   Future<void> _saveBloodType(String? value) async {
     setState(() => _savingBloodType = true);
@@ -1227,13 +1195,7 @@ class _HealthTabState extends State<HealthTab> with TickerProviderStateMixin {
 
   // --- 3. Tarjeta de Pasos en la Semana (Azul Gradiente) ---
   Widget _buildWeeklyStepsCard(HealthMetrics metrics) {
-    final historyWeek = _historyWeek;
-    final weekly = historyWeek == null
-        ? metrics.weeklySteps
-        : _historySteps ?? const <int>[];
-    final end = historyWeek == null ? null : DateTime(
-      historyWeek.year, historyWeek.month, historyWeek.day + 6,
-    );
+    final weekly = metrics.weeklySteps;
     // Días de la semana: L, M, M, J, V, S, D
     const dayLabels = ['L', 'M', 'M', 'J', 'V', 'S', 'D'];
 
@@ -1321,58 +1283,21 @@ class _HealthTabState extends State<HealthTab> with TickerProviderStateMixin {
           ),
           const SizedBox(height: 18),
 
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              IconButton(
-                onPressed: () => _changeStepWeek(-1),
-                tooltip: 'Semana anterior',
-                icon: const Icon(Icons.chevron_left),
+          const Padding(
+            padding: EdgeInsets.only(bottom: 8),
+            child: Text(
+              'Esta semana',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: Color(0xFF64748B),
               ),
-              Flexible(
-                child: Text(
-                  historyWeek == null || end == null
-                      ? 'Esta semana'
-                      : '${historyWeek.day}/${historyWeek.month}/${historyWeek.year}'
-                          ' – ${end.day}/${end.month}/${end.year}',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFF64748B),
-                  ),
-                ),
-              ),
-              IconButton(
-                onPressed: historyWeek == null ? null : () => _changeStepWeek(1),
-                tooltip: 'Semana siguiente',
-                icon: const Icon(Icons.chevron_right),
-              ),
-            ],
+            ),
           ),
-          if (_loadingHistory)
-            const SizedBox(
-              height: 140,
-              child: Center(child: CircularProgressIndicator()),
-            )
-          else if (historyWeek != null && _historySteps == null)
-            SizedBox(
-              height: 140,
-              child: Center(
-                child: TextButton(
-                  onPressed: () {
-                    setState(() => _loadingHistory = true);
-                    unawaited(_loadStepWeek(historyWeek));
-                  },
-                  child: const Text('Reintentar cargar el historial'),
-                ),
-              ),
-            )
-          else
-            // Gráfico de 7 barras verticales redondeadas en Azul Gradiente
-            SizedBox(
-              height: 140,
-              child: Row(
+          // Gráfico de 7 barras verticales redondeadas en Azul Gradiente
+          SizedBox(
+            height: 140,
+            child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: List.generate(7, (index) {

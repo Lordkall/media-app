@@ -630,6 +630,29 @@ async def get_payment_receipt(
     return {"screenshot_base64": screenshot}
 
 
+@router.get("/doctors/{user_id}/certificate")
+async def get_doctor_certificate(
+    user_id: int,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    check_admin(current_user)
+    row = (await db.execute(
+        select(
+            Doctor.medical_license_certificate_base64,
+            Doctor.medical_license_certificate_mime_type,
+        ).where(Doctor.user_id == user_id)
+    )).first()
+    if not row or not row[0]:
+        raise HTTPException(status_code=404, detail="Certificado no disponible.")
+    response.headers["Cache-Control"] = "private, max-age=300"
+    return {
+        "certificate_base64": row[0],
+        "certificate_mime_type": row[1],
+    }
+
+
 @router.post("/subscriptions/{sub_id}/approve")
 async def approve_subscription(
     sub_id: int,

@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from app.api.v1.router import api_router
@@ -51,12 +52,19 @@ async def bcv_updater_loop():
 async def appointment_history_cleanup_loop():
     while True:
         try:
+            from app.core.demographics import local_today
+            today = local_today()
+            current_monday = today - timedelta(days=today.weekday())
             async with engine.begin() as conn:
                 await conn.execute(text("""
                     DELETE FROM appointments
                     WHERE status IN ('CANCELLED', 'COMPLETED')
                       AND appointment_date < CURRENT_DATE - INTERVAL '2 months'
                 """))
+                await conn.execute(
+                    text("DELETE FROM daily_step_counts WHERE day < :current_monday"),
+                    {"current_monday": current_monday},
+                )
             await asyncio.sleep(24 * 60 * 60)
         except asyncio.CancelledError:
             break
@@ -367,6 +375,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 app.include_router(api_router, prefix="/api/v1")
 
@@ -384,7 +393,7 @@ app.mount("/api/v1/uploads", StaticFiles(directory="uploads"), name="uploads")
 async def legal_page():
     return FileResponse("static/index.html")
 
-# No-cache middleware for Flutter JS files to prevent stale browser cache
+# Revalidate Flutter shell/JS files via ETag/Last-Modified without forcing full re-downloads
 NO_CACHE_FILES = {"main.dart.js", "flutter_bootstrap.js", "flutter_service_worker.js", "index.html", "manifest.json"}
 
 @app.middleware("http")
@@ -393,9 +402,7 @@ async def no_cache_for_js(request, call_next):
     path = request.url.path.lstrip("/")
     filename = path.split("/")[-1] if path else ""
     if filename in NO_CACHE_FILES or not filename:
-        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["Expires"] = "0"
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
     return response
 
 app.mount("/", StaticFiles(directory="static", html=True), name="flutter_web")

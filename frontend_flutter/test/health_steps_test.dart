@@ -19,14 +19,19 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     });
 
-    final yesterday = DateTime.now().subtract(const Duration(days: 1));
-    final date = yesterday.toIso8601String().substring(0, 10);
+    final now = DateTime.now();
+    final currentMonday = DateTime(now.year, now.month, now.day - now.weekday + 1);
+    final previousWeekDay = currentMonday.subtract(const Duration(days: 2));
+    final prevDate = previousWeekDay.toIso8601String().substring(0, 10);
+    final currentWeekDay = now.weekday > 1 ? currentMonday : now;
+    final currDate = currentWeekDay.toIso8601String().substring(0, 10);
     SharedPreferences.setMockInitialValues({
       'user_admin_health_module_enabled': true,
       'user_other_health_module_enabled': true,
       'health_sensor_owner_v2': 'admin',
-      'user_admin_health_sensor_reading_v2': '$date:5000',
-      'user_admin_health_daily_steps_v2_$date': 3400,
+      'user_admin_health_sensor_reading_v2': '$prevDate:5000',
+      'user_admin_health_daily_steps_v2_$prevDate': 3400,
+      if (now.weekday > 1) 'user_admin_health_daily_steps_v2_$currDate': 2100,
     });
 
     final messenger =
@@ -59,10 +64,19 @@ void main() {
     await reading(10011);
     expect(today(), 11);
 
-    final monday = DateTime(
-        yesterday.year, yesterday.month, yesterday.day - yesterday.weekday + 1);
-    final week = await HealthModuleHelper.loadStepWeek(monday);
-    expect(week[yesterday.weekday - 1], 3400);
+    final previousMonday = DateTime(
+        previousWeekDay.year,
+        previousWeekDay.month,
+        previousWeekDay.day - previousWeekDay.weekday + 1);
+    final previousWeek = await HealthModuleHelper.loadStepWeek(previousMonday);
+    expect(previousWeek, everyElement(0));
+
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getInt('user_admin_health_daily_steps_v2_$prevDate'), isNull);
+    if (now.weekday > 1) {
+      final currentWeek = await HealthModuleHelper.loadStepWeek(currentMonday);
+      expect(currentWeek[0], 2100);
+    }
 
     await HealthModuleHelper.onLogout();
     await HealthModuleHelper.loadForUser('other');
@@ -82,11 +96,13 @@ void main() {
   });
 
   test(
-      'Restores Android background totals for yesterday and today without adding the live reading twice',
+      'Restores Android background totals only for current week and ignores previous weeks',
       () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     final now = DateTime.now();
-    final yesterday = DateTime(now.year, now.month, now.day - 1);
+    final currentMonday =
+        DateTime(now.year, now.month, now.day - now.weekday + 1);
+    final previousWeekDay = currentMonday.subtract(const Duration(days: 1));
     String date(DateTime value) => value.toIso8601String().substring(0, 10);
     final claims = base64Url.encode(utf8.encode(jsonEncode({'id': 'walker'})));
     SharedPreferences.setMockInitialValues({
@@ -107,7 +123,7 @@ void main() {
       expect(call.method, 'refresh');
       expect(call.arguments['account'], 'walker');
       expect(call.arguments['history'], true);
-      return {date(yesterday): 1800, date(now): 600};
+      return {date(previousWeekDay): 1800, date(now): 600};
     });
     final synced = Completer<void>();
     final client = MockClient((request) async {
@@ -115,7 +131,7 @@ void main() {
           request.url.path.endsWith('/users/me/steps')) {
         final totals = (jsonDecode(request.body) as Map)['totals'] as Map;
         if (totals[date(now)] == 600 &&
-            totals[date(yesterday)] == 1800 &&
+            !totals.containsKey(date(previousWeekDay)) &&
             !synced.isCompleted) {
           synced.complete();
         }
@@ -132,10 +148,9 @@ void main() {
       await HealthModuleHelper.initializePedometer();
       await synced.future.timeout(const Duration(seconds: 5));
       expect(HealthModuleHelper.metricsNotifier.value.steps, 600);
-      final monday = DateTime(yesterday.year, yesterday.month,
-          yesterday.day - yesterday.weekday + 1);
-      final weekly = await HealthModuleHelper.loadStepWeek(monday);
-      expect(weekly[yesterday.weekday - 1], 1800);
+      final currentWeekly =
+          await HealthModuleHelper.loadStepWeek(currentMonday);
+      expect(currentWeekly[now.weekday - 1], 600);
       await HealthModuleHelper.onLogout();
       expect(stopped, isTrue);
     }, () => client);

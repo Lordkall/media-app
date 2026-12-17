@@ -28,7 +28,7 @@ class _DoctorHeaderState extends State<DoctorHeader> {
   void initState() {
     super.initState();
     _fetchUnreadCount();
-    _notificationTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+    _notificationTimer = Timer.periodic(const Duration(seconds: 60), (_) {
       _fetchUnreadCount();
     });
   }
@@ -53,10 +53,11 @@ class _DoctorHeaderState extends State<DoctorHeader> {
       // doesn't briefly treat clinic VIP doctors as non-VIP.
       await _refreshVipStatus(role);
 
-      final response = await ApiClient.get('/users/me/notifications');
+      final response =
+          await ApiClient.get('/users/me/notifications/unread-count');
       if (response.statusCode == 200) {
-        final List<dynamic> notifs = jsonDecode(response.body);
-        int unread = notifs.where((n) => n['is_read'] == false).length;
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        final unread = (data['count'] as num?)?.toInt() ?? 0;
         if (mounted) {
           setState(() {
             _unreadCount = unread;

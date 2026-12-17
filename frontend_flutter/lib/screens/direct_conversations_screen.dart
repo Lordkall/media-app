@@ -155,7 +155,7 @@ class _DirectChatScreenState extends State<DirectChatScreen> {
     _closed = widget.conversation['is_closed'] == true;
     _initialize();
     _refreshTimer =
-        Timer.periodic(const Duration(seconds: 8), (_) => _loadMessages());
+        Timer.periodic(const Duration(seconds: 15), (_) => _loadMessages());
   }
 
   Future<void> _initialize() async {

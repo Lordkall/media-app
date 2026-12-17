@@ -67,7 +67,7 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
     _loadProfile();
     _fetchNotifications();
     // Keep admin alerts fresh while the dashboard remains open.
-    _pollingTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+    _pollingTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (mounted) _fetchNotifications();
     });
   }
@@ -310,6 +310,46 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
     }
   }
 
+  Future<void> _openRemoteImageDialog(
+    BuildContext context, {
+    required String endpoint,
+    required String fieldKey,
+    String title = 'Comprobante',
+  }) async {
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const Center(child: CircularProgressIndicator()),
+    );
+    try {
+      final response = await ApiClient.get(endpoint)
+          .timeout(const Duration(seconds: 15));
+      if (!context.mounted) return;
+      Navigator.of(context, rootNavigator: true).pop();
+      if (response.statusCode != 200) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Imagen no disponible.')),
+        );
+        return;
+      }
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      final encoded = (data[fieldKey] ?? '').toString();
+      if (encoded.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Imagen no disponible.')),
+        );
+        return;
+      }
+      _showScreenshotDialog(context, encoded, title: title);
+    } catch (_) {
+      if (!context.mounted) return;
+      Navigator.of(context, rootNavigator: true).pop();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No se pudo cargar la imagen.')),
+      );
+    }
+  }
+
   void _showScreenshotDialog(BuildContext context, String base64Image,
       {String title = 'Comprobante'}) {
     showDialog(
@@ -439,10 +479,23 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
                               : Colors.orange,
                     ),
                   ),
-                  if (paymentDetails['screenshot_base64'] != null)
+                  if (paymentDetails['screenshot_base64'] != null ||
+                      paymentDetails['has_screenshot'] == true)
                     TextButton.icon(
-                      onPressed: () => _showScreenshotDialog(
-                          context, paymentDetails['screenshot_base64']),
+                      onPressed: () {
+                        final cached = paymentDetails['screenshot_base64'];
+                        if (cached != null) {
+                          _showScreenshotDialog(context, cached.toString());
+                        } else {
+                          _openRemoteImageDialog(
+                            context,
+                            endpoint:
+                                '/admin/payment-receipts/${paymentDetails['sub_id']}',
+                            fieldKey: 'screenshot_base64',
+                            title: 'Comprobante',
+                          );
+                        }
+                      },
                       icon: const Icon(Icons.image, size: 16),
                       label: const Text('Ver captura',
                           style: TextStyle(fontSize: 12)),
@@ -509,14 +562,30 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
                     Text(
                         'Matrícula sanitaria: ${doctorDetails['medical_license_number']}'),
                   if ((doctorDetails['certificate_base64'] ?? '')
-                      .toString()
-                      .isNotEmpty)
+                          .toString()
+                          .isNotEmpty ||
+                      doctorDetails['has_certificate'] == true)
                     TextButton.icon(
-                      onPressed: () => _showScreenshotDialog(
-                        context,
-                        doctorDetails['certificate_base64'].toString(),
-                        title: 'Certificado de registro médico',
-                      ),
+                      onPressed: () {
+                        final cached =
+                            (doctorDetails['certificate_base64'] ?? '')
+                                .toString();
+                        if (cached.isNotEmpty) {
+                          _showScreenshotDialog(
+                            context,
+                            cached,
+                            title: 'Certificado de registro médico',
+                          );
+                        } else {
+                          _openRemoteImageDialog(
+                            context,
+                            endpoint:
+                                '/admin/doctors/${doctorDetails['doctor_user_id']}/certificate',
+                            fieldKey: 'certificate_base64',
+                            title: 'Certificado de registro médico',
+                          );
+                        }
+                      },
                       icon: const Icon(Icons.image, size: 16),
                       label: const Text('Ver certificado médico'),
                       style: TextButton.styleFrom(

@@ -34,7 +34,7 @@ class _SupportChatScreenState extends State<SupportChatScreen> {
     });
     _isClosed = widget.ticket['status'] == 'Cerrado';
     _loadMessages();
-    _refreshTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+    _refreshTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       _loadMessages();
     });
   }
