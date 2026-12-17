@@ -11,6 +11,7 @@ email-validator
 beautifulsoup4
 tenacity
 python-multipart
+python-dotenv
 requests
 firebase-admin
 websockets
